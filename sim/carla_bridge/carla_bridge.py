@@ -26,6 +26,7 @@ covariance is diag(sigma^2) of that noise in metres, so the estimator's measurem
 """
 # Standard library: command-line options, stopping on Ctrl-C, wait loops, file paths.
 import argparse
+import array
 import signal
 import sys
 import threading
@@ -49,6 +50,7 @@ import yaml
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import TransformStamped
 from rosgraph_msgs.msg import Clock
+from std_msgs.msg import Float64MultiArray
 from sensor_msgs.msg import CompressedImage, Imu, NavSatFix, NavSatStatus, PointCloud2, PointField
 # QoS = delivery rules of a topic (best effort or reliable, how many messages to keep).
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -217,8 +219,9 @@ def cloud_msg(stamp, frame_id, slices, attrs):
     msg.row_step = POINT_DTYPE.itemsize * n
     # CARLA returns no invalid (NaN) points.
     msg.is_dense = True
-    # The points themselves, as raw bytes.
-    msg.data = cloud.tobytes()
+    # The points themselves, as raw bytes. Given as array('B'): rclpy (Humble) checks a bytes value one byte at a
+    # time in Python, 16 ms for a 0.25 MB sweep, which kept the bridge behind the 50 ms revolution under load.
+    msg.data = array.array('B', cloud.tobytes())
     return msg
 
 
@@ -243,9 +246,11 @@ class SweepAssembler:
     than that means one is missing, and the sweep being built is thrown away: a published sweep never has a
     hole. `dropped` counts those."""
 
-    def __init__(self, n, tick_s, attrs, frame_id, publish, warn=print):
+    def __init__(self, n, tick_s, attrs, frame_id, publish, warn=print, timing=None):
         self.n, self.tick_s, self.attrs, self.frame_id = max(int(n), 1), float(tick_s), attrs, frame_id
         self.publish, self.warn = publish, warn
+        # timing(stamp, build_s, publish_s) after every published sweep, if given.
+        self.timing = timing
         # Slices of the revolution being built.
         self.slices = []
         self.dropped = 0
@@ -260,8 +265,15 @@ class SweepAssembler:
                 self.slices = []
         self.slices.append((m.timestamp, slice_points(m)))
         if len(self.slices) >= self.n:
-            self.publish(cloud_msg(self.slices[0][0], self.frame_id, self.slices, self.attrs))
+            stamp = self.slices[0][0]
+            t0 = time.perf_counter()
+            msg = cloud_msg(stamp, self.frame_id, self.slices, self.attrs)
+            t1 = time.perf_counter()
+            self.publish(msg)
+            t2 = time.perf_counter()
             self.slices = []
+            if self.timing:
+                self.timing(stamp, t1 - t0, t2 - t1)
 
 
 def imu_msg(m, frame_id, gyro_var, accel_var, accel_bias=(0.0, 0.0, 0.0)):
@@ -443,6 +455,10 @@ def main():
         pubs[name] = node.create_publisher(MSG_TYPES[name], s['topic'], qos)
     # /clock: simulation time for every node that runs with use_sim_time.
     clock_pub = node.create_publisher(Clock, '/clock', 10)
+    # Per published sweep: [stamp s, slice lag ms, build ms, publish ms, busy ms, newest tick s]. Slice lag = newest
+    # tick's sim time - the last slice's time when its callback starts (how far the callbacks run behind the world);
+    # busy = time spent in the sweep's slice callbacks (the budget is one revolution, 50 ms).
+    timing_pub = node.create_publisher(Float64MultiArray, '/carla_bridge/debug/lidar_timing', 50)
     # Sensor positions on the car, published once (latched).
     tf_static = StaticTransformBroadcaster(node)
     tf_static.sendTransform(static_transforms(active))
@@ -468,9 +484,11 @@ def main():
             # wall time of the tick for the watchdog below, and feeds the tick delta to the synchronous-mode
             # watch: the first asynchronous tick wakes the wait loop (lost_sync), which stops the sensors.
             last_tick = [time.monotonic()]
+            newest_sim = [0.0]
             watch, lost_sync = SyncWatch(), threading.Event()
 
             def on_tick(snap):
+                newest_sim[0] = snap.timestamp.elapsed_seconds
                 clock_pub.publish(Clock(clock=ros_time(snap.timestamp.elapsed_seconds)))
                 last_tick[0] = time.monotonic()
                 if watch.update(snap.timestamp.delta_seconds, snap.timestamp.elapsed_seconds):
@@ -508,11 +526,28 @@ def main():
                 # The callback runs for every measurement: convert it, publish it.
                 if name == 'lidar':
                     # One message per revolution: `assemble_sweeps` slices (1 = every measurement as it is).
-                    assembler = SweepAssembler(n_slices, tick_s, s['attributes'], frame, pub.publish, log.warning)
+                    lidar_cb = {'lag': 0.0, 'busy': 0.0, 'sweep': None}
+
+                    def on_timing(stamp, build_s, publish_s, cb=lidar_cb):
+                        cb['sweep'] = (stamp, build_s, publish_s)
+                    assembler = SweepAssembler(n_slices, tick_s, s['attributes'], frame, pub.publish, log.warning,
+                                               timing=on_timing)
                     log.info(f'LiDAR: {n_slices} slice(s) per published sweep '
                              f'(tick {tick_s} s x {n_slices} = one revolution at '
                              f'{s["attributes"]["rotation_frequency"]} Hz); fields x y z intensity time ring')
-                    sensor.listen(while_synchronous(name, assembler.add))
+
+                    def add_timed(m, cb=lidar_cb, add=assembler.add):
+                        cb['lag'] = newest_sim[0] - m.timestamp
+                        t0 = time.perf_counter()
+                        add(m)
+                        cb['busy'] += time.perf_counter() - t0
+                        if cb['sweep']:
+                            stamp, build_s, publish_s = cb['sweep']
+                            timing_pub.publish(Float64MultiArray(data=[
+                                stamp, cb['lag'] * 1e3, build_s * 1e3, publish_s * 1e3, cb['busy'] * 1e3,
+                                newest_sim[0]]))
+                            cb['busy'], cb['sweep'] = 0.0, None
+                    sensor.listen(while_synchronous(name, add_timed))
                 elif name == 'imu':
                     sensor.listen(while_synchronous(
                         name, lambda m, f=frame, p=pub: p.publish(imu_msg(m, f, gyro_var, accel_var, accel_bias))))
